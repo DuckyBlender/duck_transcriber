@@ -20,7 +20,7 @@ pub struct Database {
 
 #[derive(Default)]
 struct DatabaseState {
-    // One result per file and task, so /phonon, translations and summaries never
+    // One result per file and task, so /fluid, translations and summaries never
     // replace the whisper.cpp transcript. The i64 is when it expires.
     cache: HashMap<(FileUniqueId, TaskType), (Cached, i64)>,
     rate_limits: Vec<RateLimitEntry>,
@@ -186,7 +186,7 @@ fn count(entries: &[RateLimitEntry], user_id: Option<UserId>, since: i64) -> usi
 fn cache_expiration_seconds(task: TaskType) -> i64 {
     match task {
         TaskType::Summarize | TaskType::Caveman => SUMMARY_CACHE_EXPIRATION_HOURS * 3600,
-        TaskType::Transcribe | TaskType::Phonon | TaskType::Translate | TaskType::Enhance => {
+        TaskType::Transcribe | TaskType::Fluid | TaskType::Translate | TaskType::Enhance => {
             CACHE_EXPIRATION_DAYS * 24 * 3600
         }
     }
@@ -287,7 +287,7 @@ mod tests {
         };
         db.set_cached(&file, TaskType::Transcribe, cached);
 
-        assert!(db.get_cached(&file, TaskType::Phonon).is_none());
+        assert!(db.get_cached(&file, TaskType::Fluid).is_none());
         let hit = db.get_cached(&file, TaskType::Transcribe).unwrap();
         assert_eq!((hit.text.as_str(), hit.seconds), ("a", 60));
 

@@ -26,7 +26,7 @@ The bot can be added to groups to automatically transcribe voice messages. In gr
 - `/start`: Initializes the bot and provides a welcome message
 - `/help`: Provides information on how to use the bot and its features
 - `/transcribe`: Transcribes the voice, audio, or video note in the reply message
-- `/phonon`: Transcribes the voice, audio, or video note in the reply message with Phonon-2.5 instead of Whisper
+- `/fluid`: Transcribes the voice, audio, or video note in the reply message with Fluid Speech Pro instead of Whisper
 - `/translate` (aliases: `english`, `en`): Translates (into English) the voice, audio, or video note in the reply message
 - `/summarize`: Summarizes the voice, audio, or video note in the reply message
 - `/caveman`: Summarizes the voice, audio, or video note in a "caveman" style
@@ -40,7 +40,7 @@ The bot can be added to groups to automatically transcribe voice messages. In gr
 - **Language**: Rust with async/await
 - **Telegram API**: Built using the `teloxide` crate
 - **Transcription**: whisper.cpp server (`large-v3-turbo`) over HTTP with `reqwest` and rustls
-- **`/phonon`**: [Phonon-2.5](https://huggingface.co/FermionResearch/Phonon-2.5), a 156 MB low-bit build of NVIDIA's Parakeet TDT 0.6B v3 for 25 languages, served by `fermion serve` on the CPU and kept in RAM (about 1.2 GB). It gets the same decoded 16 kHz mono WAV as whisper.cpp. Its transcripts are cached separately from whisper.cpp's
+- **`/fluid`**: [Fluid Speech Pro](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-gguf), FluidVoice's fine-tune of NVIDIA's Parakeet TDT 0.6B v3 for 25 languages, as a 941 MB 8-bit GGUF served by [parakeet.cpp](https://github.com/mudler/parakeet.cpp) on the CPU (about 1.3 GB of RAM). The bot cuts recordings into pieces of 25 to 35 seconds at pauses before sending them, because parakeet.cpp's memory grows with the square of a recording's length. Its transcripts are cached separately from whisper.cpp's
 - **`/enhance`**: [NVIDIA RE-USE](https://huggingface.co/nvidia/RE-USE), a 9.6M parameter speech enhancement model, served by `scripts/reuse_server.py` on the GPU. It runs NVIDIA's own model code in fp32 and, like NVIDIA's `inference_chunk.py`, cuts recordings into chunks that overlap by half, because the model was trained on clips under 10 seconds. Recordings are decoded to 32 kHz mono WAV for it: on noisy test clips, 32 kHz scored higher than 16 kHz on every clip and restores what's above 8 kHz as well as 48 kHz, at two thirds of 48 kHz's GPU time. The chunks are 2 seconds instead of NVIDIA's 5: the model's weights are only 38 MB, but its working memory grows with the chunk, and at 32 kHz 2 second chunks use about 950 MB of VRAM while it works (165 MB idle), within the 1.5 GB llama.cpp leaves free. It enhances at about 0.7x realtime, and transcriptions take about twice as long while it runs; the result is sent back as an Ogg Opus voice message, and its Telegram file id is cached for 7 days (until the bot restarts), so the same recording isn't enhanced again in that time. The bot sends RE-USE one recording at a time and lets two more wait; any more get 😴 right away
 - **Translation & summaries**: llama.cpp server (`NVIDIA-Nemotron-3.5-Bolt-E4B` `UD-Q4_K_XL` GGUF from Unsloth) through its OpenAI-compatible chat completions endpoint, with reasoning turned off
 - **TLS**: Uses rustls everywhere (no OpenSSL dependencies)
@@ -72,32 +72,31 @@ The bot can be added to groups to automatically transcribe voice messages. In gr
 - `TELEGRAM_BOT_TOKEN`: The token for your Telegram bot
 - `WHISPER_LOCAL_URL`: whisper.cpp inference endpoint (default: `http://host.docker.internal:8080/inference`)
 - `LLM_URL`: llama.cpp chat completions endpoint (default: `http://host.docker.internal:8081/v1/chat/completions`)
-- `PHONON_URL`: Phonon transcription endpoint for `/phonon` (default: `http://host.docker.internal:8082/v1/audio/transcriptions`)
+- `FLUID_URL`: parakeet.cpp transcription endpoint for `/fluid` (default: `http://host.docker.internal:8082/v1/audio/transcriptions`)
 - `REUSE_URL`: RE-USE enhancement endpoint for `/enhance` (default: `http://host.docker.internal:8083/v1/audio/enhance`)
 
 ## Deployment
 
 The bot needs four servers running on the host: whisper.cpp, llama.cpp,
-Phonon and RE-USE. whisper.cpp, llama.cpp and RE-USE share one GPU, so start
+Fluid and RE-USE. whisper.cpp, llama.cpp and RE-USE share one GPU, so start
 whisper.cpp first. llama-server then fits as many model layers into the VRAM
 that is left as it can and keeps the rest in RAM, leaving 1.5 GB free
 (`LLAMA_FIT_TARGET`, in MiB) for RE-USE, which starts once llama-server has
 loaded. whisper.cpp runs large-v3-turbo with 8-bit weights (`q8_0`), which
 need 1.2 GB of VRAM instead of 1.9 GB and transcribe as accurately as f16.
-Phonon runs on the CPU only.
+Fluid runs on the CPU only.
 
 ```bash
 scripts/start-whisper-tmux.sh   # whisper.cpp on :8080
 scripts/start-llama-tmux.sh     # llama.cpp on :8081, waits for whisper.cpp
-scripts/start-phonon-tmux.sh    # Phonon-2.5 on :8082, for /phonon
+scripts/start-fluid-tmux.sh     # Fluid Speech Pro on :8082, for /fluid
 scripts/start-reuse-tmux.sh     # RE-USE on :8083, for /enhance, waits for llama.cpp
 ```
 
 `start-llama-tmux.sh` expects a CUDA build of llama.cpp in `~/llama.cpp`
 (override with `LLAMA_CPP_DIR`) and downloads the model GGUF on first start.
-`start-phonon-tmux.sh` installs Phonon into `~/phonon/venv` with
-[uv](https://docs.astral.sh/uv/) on first start (override with `PHONON_DIR`);
-the model downloads on the server's first start.
+`start-fluid-tmux.sh` builds parakeet.cpp and downloads the model into
+`~/fluid` on first start (override with `FLUID_DIR`).
 `start-reuse-tmux.sh` runs `scripts/reuse_server.py` with
 [uv](https://docs.astral.sh/uv/), which installs its dependencies (PyTorch with
 CUDA and `mamba_ssm`) on the first start; the model (`REUSE_MODEL`, default
@@ -108,7 +107,7 @@ To start them after a reboot, add them to the crontab in this order:
 ```
 @reboot /path/to/duck_transcriber/scripts/start-whisper-tmux.sh
 @reboot /path/to/duck_transcriber/scripts/start-llama-tmux.sh
-@reboot /path/to/duck_transcriber/scripts/start-phonon-tmux.sh
+@reboot /path/to/duck_transcriber/scripts/start-fluid-tmux.sh
 @reboot /path/to/duck_transcriber/scripts/start-reuse-tmux.sh
 ```
 
@@ -121,7 +120,7 @@ To start them after a reboot, add them to the crontab in this order:
    TELEGRAM_BOT_TOKEN=your_bot_token
    WHISPER_LOCAL_URL=http://localhost:8080/inference
    LLM_URL=http://localhost:8081/v1/chat/completions
-   PHONON_URL=http://localhost:8082/v1/audio/transcriptions
+   FLUID_URL=http://localhost:8082/v1/audio/transcriptions
    REUSE_URL=http://localhost:8083/v1/audio/enhance
    ```
    The bot also needs `ffmpeg` on the `PATH`: every recording is decoded with it
@@ -134,7 +133,7 @@ To start them after a reboot, add them to the crontab in this order:
 ### Docker
 
 Build and run the bot in Docker with an optimized multi-stage build. whisper.cpp,
-llama.cpp, Phonon and RE-USE are not part of Docker or compose; start them on the host first
+llama.cpp, Fluid and RE-USE are not part of Docker or compose; start them on the host first
 (see above), then start duck_transcriber:
 
 ```bash

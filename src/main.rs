@@ -14,9 +14,9 @@ use utils::{SentVoice, reply, send_result, send_voice, set_reaction, start_typin
 
 mod database;
 mod enhance;
+mod fluid;
 mod llm;
 mod media;
-mod phonon;
 mod transcribe;
 mod types;
 mod utils;
@@ -152,7 +152,7 @@ async fn handle_command(
         BotCommand::Limits => return reply(bot, message, &limits_text(), html).await,
         BotCommand::Donate => return reply(bot, message, DONATE_TEXT, html).await,
         BotCommand::Transcribe => (TaskType::Transcribe, "transcribe it"),
-        BotCommand::Phonon => (TaskType::Phonon, "transcribe it with Phonon-2.5"),
+        BotCommand::Fluid => (TaskType::Fluid, "transcribe it with Fluid Speech Pro"),
         BotCommand::Translate => (TaskType::Translate, "translate it"),
         BotCommand::Summarize => (TaskType::Summarize, "summarize it"),
         BotCommand::Caveman => (TaskType::Caveman, "summarize it like a caveman"),
@@ -183,12 +183,12 @@ fn privacy_text() -> String {
         • Message contents and user details are not stored in logs\n\
         • Join @sussy_announcements for support/questions\n\
         • Transcribes with {} running locally on an RTX 3050 Mobile\n\
-        • /phonon transcribes with {} running locally on the CPU\n\
+        • /fluid transcribes with {} running locally on the CPU\n\
         • Translates and summarizes with {} running locally on the same machine\n\
         • /enhance cleans up audio with {} running locally on the same GPU\n\
         • Audio and text are never sent to any third-party service",
         transcribe::WHISPER_MODEL,
-        phonon::PHONON_MODEL,
+        fluid::FLUID_MODEL,
         llm::LLM_MODEL,
         enhance::REUSE_MODEL
     )
@@ -424,10 +424,10 @@ async fn get_transcript(
     file: &FileMeta,
     task: TaskType,
 ) -> Result<Cached, Stop> {
-    // Only /phonon uses Phonon; translations and summaries start from the
+    // Only /fluid uses Fluid; translations and summaries start from the
     // whisper.cpp transcript, so they reuse what /transcribe cached.
     let source = match task {
-        TaskType::Phonon => TaskType::Phonon,
+        TaskType::Fluid => TaskType::Fluid,
         _ => TaskType::Transcribe,
     };
     if let Some(cached) = db.get_cached(&file.unique_id, source) {
@@ -445,13 +445,13 @@ async fn get_transcript(
     check_length(task, wav.seconds).map_err(Stop::Reply)?;
 
     let engine = match source {
-        TaskType::Phonon => phonon::PHONON_MODEL,
+        TaskType::Fluid => fluid::FLUID_MODEL,
         _ => transcribe::WHISPER_MODEL,
     };
     info!("Transcribing {}s of audio with {engine}", wav.seconds);
     let started = Instant::now();
     let text = match source {
-        TaskType::Phonon => phonon::transcribe(wav.bytes).await,
+        TaskType::Fluid => fluid::transcribe(wav.bytes).await,
         _ => transcribe::transcribe(wav.bytes).await,
     }
     .map_err(|e| {
@@ -572,7 +572,7 @@ mod tests {
         );
         assert!(check_length(TaskType::Summarize, 1800).is_ok());
         assert_eq!(
-            check_length(TaskType::Phonon, 1801).unwrap_err(),
+            check_length(TaskType::Fluid, 1801).unwrap_err(),
             "Duration is above 30 minutes"
         );
     }

@@ -27,7 +27,7 @@ pub async fn send_result(bot: &Bot, message: &Message, text: &str, task: TaskTyp
     // bytes.
     if text.encode_utf16().count() > MAX_MESSAGE_LEN {
         let label = match task {
-            TaskType::Transcribe | TaskType::Phonon => "transcript",
+            TaskType::Transcribe | TaskType::Fluid => "transcript",
             TaskType::Translate => "translation",
             TaskType::Summarize | TaskType::Caveman => "summary",
             TaskType::Enhance => "recording",
@@ -173,7 +173,7 @@ fn expandable_quote(text: &str) -> String {
     format!("<blockquote expandable>{}</blockquote>", html::escape(text))
 }
 
-/// Sends a request to one of the local servers (whisper.cpp, Phonon or
+/// Sends a request to one of the local servers (whisper.cpp, parakeet.cpp or
 /// llama.cpp) and parses its JSON answer. Failures are logged here with the
 /// start of the body, so callers only decide how to react.
 pub async fn post_json<T: DeserializeOwned>(

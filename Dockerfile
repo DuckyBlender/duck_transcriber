@@ -20,7 +20,7 @@ RUN cargo build --release
 # Stage 4: Runtime - minimal final image
 # Use rust:1-slim base to ensure GLIBC compatibility
 FROM rust:1-slim AS runtime
-# ffmpeg decodes every recording to the 16 kHz mono WAV that whisper.cpp and Phonon
+# ffmpeg decodes every recording to the 16 kHz mono WAV that whisper.cpp and Fluid
 # get, which is also how the bot measures its length.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

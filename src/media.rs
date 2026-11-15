@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 
-/// The sample rate whisper.cpp and Phonon get.
+/// The sample rate whisper.cpp and Fluid get.
 pub const SPEECH_RATE: u32 = 16_000;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
 // The containers Telegram voice messages, video notes, videos and audio files
@@ -119,7 +119,44 @@ fn wav_seconds(len: usize, sample_rate: u32) -> u32 {
     (len / bytes_per_second(sample_rate) as usize) as u32
 }
 
-/// The decoded audio as the upload whisper.cpp and Phonon expect.
+/// The samples in a `to_wav` output, without the header in front of them.
+pub fn wav_samples(wav: &[u8]) -> &[u8] {
+    // Chunks follow the 12 byte RIFF header, each with a 4 byte name and a 4
+    // byte length. ffmpeg can't go back to fill in the data chunk's length
+    // when it writes to a pipe, so the samples are everything after its header.
+    let mut at = 12;
+    while let Some(header) = wav.get(at..at + 8) {
+        if &header[..4] == b"data" {
+            let samples = &wav[at + 8..];
+            return &samples[..samples.len() / 2 * 2];
+        }
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        // Chunks are padded to an even length.
+        at += 8 + len + len % 2;
+    }
+    &[]
+}
+
+/// Mono 16-bit `samples` as a WAV file.
+pub fn wav_file(samples: &[u8], sample_rate: u32) -> Vec<u8> {
+    let mut wav = Vec::with_capacity(44 + samples.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // length of the fmt chunk
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // channels
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&bytes_per_second(sample_rate).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // bytes per sample
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(samples);
+    wav
+}
+
+/// The decoded audio as the upload whisper.cpp and Fluid expect.
 pub fn wav_part(wav: Vec<u8>) -> Part {
     Part::bytes(wav)
         .file_name("audio.wav")
@@ -153,6 +190,22 @@ mod tests {
         assert_eq!(wav_seconds(78 + 95 * 32_000, SPEECH_RATE), 95);
         assert_eq!(wav_seconds(78 + 95 * 64_000, 32_000), 95);
         assert_eq!(wav_seconds(78, SPEECH_RATE), 0);
+    }
+
+    #[test]
+    fn finds_the_samples_behind_any_header() {
+        let samples = [1, 0, 2, 0, 3, 0];
+        assert_eq!(wav_samples(&wav_file(&samples, SPEECH_RATE)), samples);
+
+        // What ffmpeg writes to a pipe: a LIST chunk before the data chunk,
+        // whose length was never filled in.
+        let mut piped = b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0".to_vec();
+        piped.extend_from_slice(&[0; 16]);
+        piped.extend_from_slice(b"LIST\x03\0\0\0abc\0data\xff\xff\xff\xff");
+        piped.extend_from_slice(&samples);
+        assert_eq!(wav_samples(&piped), samples);
+
+        assert!(wav_samples(b"not a wav file").is_empty());
     }
 
     #[test]
