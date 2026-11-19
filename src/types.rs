@@ -2,7 +2,10 @@ use teloxide::types::{FileMeta, Message};
 use teloxide::utils::command::BotCommands;
 
 #[derive(BotCommands, Clone)]
-#[command(rename_rule = "lowercase")]
+#[command(
+    rename_rule = "lowercase",
+    description = "Send a voice message or video note to transcribe it. Reply to a summary or translation with a question to ask about the recording (in groups, end it with ? or mention the bot); in DMs, transcripts too."
+)]
 pub enum BotCommand {
     #[command(description = "display this text")]
     Help,
@@ -57,4 +60,17 @@ pub fn audio_file(message: &Message) -> Option<&FileMeta> {
         .or_else(|| message.video_note().map(|note| &note.file))
         .or_else(|| message.video().map(|video| &video.file))
         .or_else(|| message.audio().map(|audio| &audio.file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_mentions_follow_up_questions_above_the_commands() {
+        let help = BotCommand::descriptions().to_string();
+        assert!(help.starts_with("Send a voice message"), "{help}");
+        assert!(help.contains("with a question"));
+        assert!(help.contains("/help"));
+    }
 }

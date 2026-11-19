@@ -19,8 +19,14 @@ const MAX_LOGGED_BODY_CHARS: usize = 2000;
 
 /// Sends the result of `task`: summaries in italics; transcripts and
 /// translations in an expandable quote in groups, so long ones stay short until
-/// someone taps them, and as plain text in DMs.
-pub async fn send_result(bot: &Bot, message: &Message, text: &str, task: TaskType) {
+/// someone taps them, and as plain text in DMs. Returns the sent message, so
+/// questions can be asked about it.
+pub async fn send_result(
+    bot: &Bot,
+    message: &Message,
+    text: &str,
+    task: TaskType,
+) -> Option<Message> {
     let text = text.trim();
     // The length check runs on the plain text so an oversized result is sent as
     // a file without the HTML markup. Telegram counts UTF-16 code units, not
@@ -40,16 +46,15 @@ pub async fn send_result(bot: &Bot, message: &Message, text: &str, task: TaskTyp
             .reply_to(message.id)
             .disable_notification(true)
             .await;
-        if let Err(err) = sent {
-            warn!("Failed to send document: {err}");
-        }
-        return;
+        return sent
+            .inspect_err(|err| warn!("Failed to send document: {err}"))
+            .ok();
     }
 
     match task {
         TaskType::Summarize | TaskType::Caveman => {
             let italic = format!("<i>{}</i>", html::escape(text));
-            reply(bot, message, &italic, Some(ParseMode::Html)).await;
+            reply(bot, message, &italic, Some(ParseMode::Html)).await
         }
         _ if message.chat.is_private() => reply(bot, message, text, None).await,
         _ => reply(bot, message, &expandable_quote(text), Some(ParseMode::Html)).await,
@@ -99,7 +104,14 @@ pub async fn send_voice(bot: &Bot, message: &Message, voice: InputFile, seconds:
     }
 }
 
-pub async fn reply(bot: &Bot, message: &Message, text: &str, parse_mode: Option<ParseMode>) {
+/// Replies to `message` without a notification. Returns the sent message, or
+/// `None` when Telegram refused it.
+pub async fn reply(
+    bot: &Bot,
+    message: &Message,
+    text: &str,
+    parse_mode: Option<ParseMode>,
+) -> Option<Message> {
     let mut request = bot
         .send_message(message.chat.id, text)
         .reply_to(message.id)
@@ -109,9 +121,10 @@ pub async fn reply(bot: &Bot, message: &Message, text: &str, parse_mode: Option<
         request = request.parse_mode(parse_mode);
     }
 
-    if let Err(err) = request.await {
-        warn!("Failed to send message: {err}");
-    }
+    request
+        .await
+        .inspect_err(|err| warn!("Failed to send message: {err}"))
+        .ok()
 }
 
 pub async fn set_reaction(bot: &Bot, message: &Message, emoji: &str) {

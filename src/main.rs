@@ -1,5 +1,5 @@
 use chrono::Local;
-use database::{Cached, Database, Quota, QuotaLimits, QuotaUsage};
+use database::{Cached, Database, FollowUp, Quota, QuotaLimits, QuotaUsage};
 use dotenvy::dotenv;
 use log::{debug, info, warn};
 use std::env;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use teloxide::net::Download;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, FileId, FileMeta, InputFile, Me, ParseMode};
+use teloxide::types::{ChatAction, FileId, FileMeta, InputFile, Me, MessageKind, ParseMode};
 use teloxide::utils::command::BotCommands;
 use types::{BotCommand, TaskType, audio_file};
 use utils::{SentVoice, reply, send_result, send_voice, set_reaction, start_typing_indicator};
@@ -52,7 +52,11 @@ const BUSY_REACTION: &str = "😴";
 // produce a result.
 const FAILED_REACTION: &str = "💔";
 
-const START_TEXT: &str = "Welcome! Send a voice message or video note to transcribe it. You can also use /help to see all available commands.";
+const START_TEXT: &str = "Welcome! Send a voice message or video note to transcribe it, then reply to the transcript with a question to ask about it. You can also use /help to see all available commands.";
+// Sent in DMs when a reply to one of the bot's messages can't be answered: the
+// conversation expired, the bot restarted, the recording had no speech, or the
+// message was never about a transcript, like an enhanced recording.
+const TOO_OLD_TEXT: &str = "I can't answer questions about this message. It may be too old, the recording may have had no speech, or it isn't a transcript, translation or summary. Reply to the recording with /summarize to start again.";
 const DONATE_TEXT: &str = "<b>Support duck_transcriber_bot</b>\n\
     If you would like to help cover hosting costs, you can donate!\n\n\
     <b>Bitcoin</b>\n\
@@ -124,6 +128,18 @@ async fn handle_message(
         return Ok(());
     }
 
+    // A text reply to one of the bot's messages is a question about the
+    // recording behind it. Unknown commands and commands for other bots aren't.
+    if let Some(question) = message
+        .text()
+        .filter(|text| is_question(text, message.chat.is_private(), me.username()))
+        && let Some(replied) = message.reply_to_message()
+        && replied.from.as_ref().is_some_and(|user| user.id == me.id)
+    {
+        handle_follow_up(&bot, &db, &message, replied, question, user_id).await;
+        return Ok(());
+    }
+
     // Voice messages and video notes are transcribed everywhere, videos and
     // audio files only in DMs.
     let auto =
@@ -145,12 +161,25 @@ async fn handle_command(
     let html = Some(ParseMode::Html);
     let (task, usage) = match command {
         BotCommand::Help => {
-            return reply(bot, message, &BotCommand::descriptions().to_string(), None).await;
+            reply(bot, message, &BotCommand::descriptions().to_string(), None).await;
+            return;
         }
-        BotCommand::Start => return reply(bot, message, START_TEXT, None).await,
-        BotCommand::Privacy => return reply(bot, message, &privacy_text(), html).await,
-        BotCommand::Limits => return reply(bot, message, &limits_text(), html).await,
-        BotCommand::Donate => return reply(bot, message, DONATE_TEXT, html).await,
+        BotCommand::Start => {
+            reply(bot, message, START_TEXT, None).await;
+            return;
+        }
+        BotCommand::Privacy => {
+            reply(bot, message, &privacy_text(), html).await;
+            return;
+        }
+        BotCommand::Limits => {
+            reply(bot, message, &limits_text(), html).await;
+            return;
+        }
+        BotCommand::Donate => {
+            reply(bot, message, DONATE_TEXT, html).await;
+            return;
+        }
         BotCommand::Transcribe => (TaskType::Transcribe, "transcribe it"),
         BotCommand::Fluid => (TaskType::Fluid, "transcribe it with Fluid Speech Pro"),
         BotCommand::Translate => (TaskType::Translate, "translate it"),
@@ -173,6 +202,75 @@ async fn handle_command(
     }
 }
 
+/// Answers `question`, a reply to the bot's message `replied`, from the
+/// transcript of the recording that message is about, and continues from the
+/// questions and answers that led to it.
+async fn handle_follow_up(
+    bot: &Bot,
+    db: &Database,
+    request: &Message,
+    replied: &Message,
+    question: &str,
+    user_id: UserId,
+) {
+    let Some(follow_up) = db.get_follow_up(request.chat.id, replied.id) else {
+        // In groups people reply to the bot's messages to talk to each other.
+        // Service messages, like the one that opens a forum topic, aren't
+        // messages anyone meant to reply to.
+        let result = matches!(replied.kind, MessageKind::Common(_));
+        if request.chat.is_private() && result {
+            reply(bot, request, TOO_OLD_TEXT, None).await;
+        }
+        return;
+    };
+    info!("Received a follow-up question about message {}", replied.id);
+    // Checked before the rate limit, like in handle_audio.
+    let Some(typing) =
+        start_typing_indicator(bot.clone(), request.chat.id, ChatAction::Typing).await
+    else {
+        return;
+    };
+    let question = question.trim();
+    let result = run_follow_up(db, &follow_up, question, user_id).await;
+    drop(typing);
+
+    match result {
+        // Each answer can be asked about in turn, continuing from it.
+        Ok(answer) => {
+            if let Some(sent) = reply(bot, request, &answer, None).await {
+                let follow_up = follow_up.then(question.to_string(), answer);
+                db.set_follow_up(sent.chat.id, sent.id, follow_up);
+            }
+        }
+        Err(Stop::Reply(text)) => {
+            reply(bot, request, &text, None).await;
+        }
+        Err(Stop::React(emoji)) => set_reaction(bot, request, emoji).await,
+    }
+}
+
+/// The answer to a follow-up question. Questions count against the same limits
+/// as summaries.
+async fn run_follow_up(
+    db: &Database,
+    follow_up: &FollowUp,
+    question: &str,
+    user_id: UserId,
+) -> Result<String, Stop> {
+    if !db.check_and_record_usage(user_id, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_PER_HOUR) {
+        return Err(Stop::React(USER_RATE_LIMIT_REACTION));
+    }
+    check_quota(db, Quota::Llm, user_id, &LLM_LIMITS)?;
+
+    info!("Asking {} a follow-up question", llm::LLM_MODEL);
+    llm::ask(&follow_up.transcript, &follow_up.turns, question)
+        .await
+        .map_err(|e| {
+            warn!("Failed to answer a follow-up question: {e}");
+            Stop::React(FAILED_REACTION)
+        })
+}
+
 fn privacy_text() -> String {
     format!(
         "<b>Privacy Policy:</b>\n\n\
@@ -180,6 +278,7 @@ fn privacy_text() -> String {
         • All cache is in-memory only and cleared on bot restart\n\
         • Transcriptions/translations cache for 7 days; summaries for 1 hour\n\
         • Rate limits use temporary in-memory per-user timestamps\n\
+        • Questions about a recording, their answers and its transcript are kept in memory for 24 hours, so you can keep asking\n\
         • Message contents and user details are not stored in logs\n\
         • Join @sussy_announcements for support/questions\n\
         • Transcribes with {} running locally on an RTX 3050 Mobile\n\
@@ -200,7 +299,7 @@ fn limits_text() -> String {
         <b>All audio commands</b> (per user)\n\
         • <b>Per Minute:</b> {} requests\n\
         • <b>Per Hour:</b> {} requests\n\n\
-        <b>/translate, /summarize and /caveman</b>\n\
+        <b>/translate, /summarize, /caveman and follow-up questions</b>\n\
         • <b>Per User:</b> {} per hour, {} per day\n\
         • <b>Whole Bot:</b> {} per hour\n\
         • <b>/translate:</b> recordings up to {} minutes\n\n\
@@ -237,8 +336,16 @@ enum Stop {
 /// What an audio request is answered with: text, or for /enhance the cleaned
 /// up recording as a voice message.
 enum Answer {
-    Text(String),
-    Voice { voice: InputFile, seconds: u32 },
+    /// The result and the transcript it came from, which questions about the
+    /// result are answered from. `None` when it couldn't be made.
+    Text {
+        text: String,
+        transcript: Option<String>,
+    },
+    Voice {
+        voice: InputFile,
+        seconds: u32,
+    },
 }
 
 /// Runs `task` on `file` and answers `request`. Every audio command and every
@@ -263,14 +370,22 @@ async fn handle_audio(
     };
     let result = match task {
         TaskType::Enhance => run_enhance(bot, db, file, user_id).await,
-        _ => run_task(bot, db, file, task, user_id)
-            .await
-            .map(Answer::Text),
+        _ => run_task(bot, db, file, task, user_id).await,
     };
     drop(typing);
 
     match result {
-        Ok(Answer::Text(text)) => send_result(bot, request, &text, task).await,
+        Ok(Answer::Text { text, transcript }) => {
+            let sent = send_result(bot, request, &text, task).await;
+            // Recordings without speech have nothing to ask about.
+            if let Some(sent) = sent
+                && let Some(transcript) = transcript.filter(|text| !text.is_empty())
+                && can_ask_about(task, request.chat.is_private())
+            {
+                let follow_up = FollowUp::new(transcript.into());
+                db.set_follow_up(sent.chat.id, sent.id, follow_up);
+            }
+        }
         Ok(Answer::Voice { voice, seconds }) => {
             match send_voice(bot, request, voice, seconds).await {
                 // Telegram sends a file it already has again by its id, so the
@@ -286,8 +401,35 @@ async fn handle_audio(
                 SentVoice::Failed => set_reaction(bot, request, FAILED_REACTION).await,
             }
         }
-        Err(Stop::Reply(text)) => reply(bot, request, &text, None).await,
+        Err(Stop::Reply(text)) => {
+            reply(bot, request, &text, None).await;
+        }
         Err(Stop::React(emoji)) => set_reaction(bot, request, emoji).await,
+    }
+}
+
+/// Whether a text reply to the bot is meant as a question. In DMs every reply
+/// is; in groups people also reply to the bot's messages to talk to each other,
+/// so only replies that mention the bot or end in a question mark are.
+fn is_question(text: &str, private: bool, username: &str) -> bool {
+    if text.starts_with('/') {
+        return false;
+    }
+    private
+        || text.trim_end().ends_with(['?', '？'])
+        || text
+            .to_lowercase()
+            .contains(&format!("@{}", username.to_lowercase()))
+}
+
+/// Whether a reply to the result of `task` is a question for the bot. In groups
+/// people reply to transcripts to talk to each other, and an enhanced recording
+/// has no text of its own.
+fn can_ask_about(task: TaskType, private: bool) -> bool {
+    match task {
+        TaskType::Summarize | TaskType::Caveman | TaskType::Translate => true,
+        TaskType::Transcribe | TaskType::Fluid => private,
+        TaskType::Enhance => false,
     }
 }
 
@@ -299,7 +441,7 @@ async fn run_task(
     file: &FileMeta,
     task: TaskType,
     user_id: UserId,
-) -> Result<String, Stop> {
+) -> Result<Answer, Stop> {
     if !db.check_and_record_usage(user_id, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_PER_HOUR) {
         return Err(Stop::React(USER_RATE_LIMIT_REACTION));
     }
@@ -314,7 +456,14 @@ async fn run_task(
             "Found the {task} result for {} in the cache",
             file.unique_id
         );
-        return Ok(cached.text);
+        // Questions about it are answered from the whisper.cpp transcript it
+        // was made from. That can expire first, and is then transcribed again,
+        // which costs no LLM quota.
+        let transcript = get_transcript(bot, db, file, task).await.ok();
+        return Ok(Answer::Text {
+            text: cached.text,
+            transcript: transcript.map(|transcript| transcript.text),
+        });
     }
 
     let transcript = get_transcript(bot, db, file, task).await?;
@@ -324,11 +473,17 @@ async fn run_task(
             TaskType::Summarize | TaskType::Caveman => {
                 Err(Stop::Reply("No text found in audio".to_string()))
             }
-            _ => Ok("<no text>".to_string()),
+            _ => Ok(Answer::Text {
+                text: "<no text>".to_string(),
+                transcript: None,
+            }),
         };
     }
     let Some(prompt) = prompt else {
-        return Ok(transcript.text);
+        return Ok(Answer::Text {
+            text: transcript.text.clone(),
+            transcript: Some(transcript.text),
+        });
     };
 
     check_quota(db, Quota::Llm, user_id, &LLM_LIMITS)?;
@@ -345,7 +500,10 @@ async fn run_task(
         seconds: transcript.seconds,
     };
     db.set_cached(&file.unique_id, task, result.clone());
-    Ok(result.text)
+    Ok(Answer::Text {
+        text: result.text,
+        transcript: Some(transcript.text),
+    })
 }
 
 /// The cleaned up recording for /enhance: sent again from the cache when it
@@ -578,11 +736,40 @@ mod tests {
     }
 
     #[test]
+    fn replies_to_transcripts_are_questions_only_in_dms() {
+        for task in [TaskType::Summarize, TaskType::Caveman, TaskType::Translate] {
+            assert!(can_ask_about(task, true));
+            assert!(can_ask_about(task, false));
+        }
+        for task in [TaskType::Transcribe, TaskType::Fluid] {
+            assert!(can_ask_about(task, true));
+            assert!(!can_ask_about(task, false));
+        }
+        assert!(!can_ask_about(TaskType::Enhance, true));
+        assert!(!can_ask_about(TaskType::Enhance, false));
+    }
+
+    #[test]
     fn enhance_has_its_own_length_limit() {
         assert!(check_length(TaskType::Enhance, 60).is_ok());
         assert_eq!(
             check_length(TaskType::Enhance, 61).unwrap_err(),
             "/enhance is limited to recordings up to 1 minute."
         );
+    }
+
+    #[test]
+    fn groups_only_take_questions_and_mentions() {
+        let bot = "duck_transcriber_bot";
+        assert!(is_question("lol", true, bot));
+        assert!(!is_question("lol", false, bot));
+        assert!(is_question("who is that? ", false, bot));
+        assert!(is_question("kto to？", false, bot));
+        assert!(is_question(
+            "@Duck_Transcriber_Bot summarize the plan",
+            false,
+            bot
+        ));
+        assert!(!is_question("/summarize", true, bot));
     }
 }

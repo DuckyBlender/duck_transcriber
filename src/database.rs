@@ -1,18 +1,22 @@
 use crate::types::TaskType;
 use log::{info, warn};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-use teloxide::types::{FileUniqueId, UserId};
+use teloxide::types::{ChatId, FileUniqueId, MessageId, UserId};
 
 const CACHE_EXPIRATION_DAYS: i64 = 7;
 const SUMMARY_CACHE_EXPIRATION_HOURS: i64 = 1;
 const RATE_LIMIT_CLEANUP_MINUTES: i64 = 120;
+const FOLLOW_UP_EXPIRATION_HOURS: i64 = 24;
+// Only the latest questions and answers go back to llama.cpp, so a long
+// conversation doesn't grow the prompt forever.
+const MAX_FOLLOW_UP_TURNS: usize = 4;
 // Quotas have daily limits, so their usage is kept for a full day.
 const QUOTA_USAGE_CLEANUP_HOURS: i64 = 24;
 
-/// The bot's in-memory state: cached results and rate limit records. All of it
-/// is lost on restart.
+/// The bot's in-memory state: cached results, follow-up conversations and rate
+/// limit records. All of it is lost on restart.
 #[derive(Default)]
 pub struct Database {
     state: Mutex<DatabaseState>,
@@ -23,6 +27,9 @@ struct DatabaseState {
     // One result per file and task, so /fluid, translations and summaries never
     // replace the whisper.cpp transcript. The i64 is when it expires.
     cache: HashMap<(FileUniqueId, TaskType), (Cached, i64)>,
+    // The bot messages that can be replied to with a question, by chat and
+    // message id. The i64 is when it expires.
+    follow_ups: HashMap<(ChatId, MessageId), (FollowUp, i64)>,
     rate_limits: Vec<RateLimitEntry>,
     quota_usage: HashMap<Quota, Vec<RateLimitEntry>>,
 }
@@ -35,6 +42,38 @@ struct DatabaseState {
 pub struct Cached {
     pub text: String,
     pub seconds: u32,
+}
+
+/// What a question about a bot message is answered from: the transcript of the
+/// recording and the questions and answers that led to that message. Every
+/// answer in a conversation shares the one transcript.
+#[derive(Clone)]
+pub struct FollowUp {
+    pub transcript: Arc<str>,
+    /// (question, answer), oldest first, at most `MAX_FOLLOW_UP_TURNS`.
+    pub turns: Vec<(String, String)>,
+}
+
+impl FollowUp {
+    pub fn new(transcript: Arc<str>) -> Self {
+        Self {
+            transcript,
+            turns: Vec::new(),
+        }
+    }
+
+    /// This conversation with one more question and answer, dropping the
+    /// oldest ones past `MAX_FOLLOW_UP_TURNS`.
+    pub fn then(&self, question: String, answer: String) -> Self {
+        let mut turns = self.turns.clone();
+        turns.push((question, answer));
+        let extra = turns.len().saturating_sub(MAX_FOLLOW_UP_TURNS);
+        turns.drain(..extra);
+        Self {
+            transcript: self.transcript.clone(),
+            turns,
+        }
+    }
 }
 
 struct RateLimitEntry {
@@ -82,6 +121,22 @@ impl Database {
         self.lock()
             .cache
             .insert((file.clone(), task), (cached, expires_at));
+    }
+
+    pub fn get_follow_up(&self, chat_id: ChatId, message_id: MessageId) -> Option<FollowUp> {
+        let now = current_timestamp();
+        self.lock()
+            .follow_ups
+            .get(&(chat_id, message_id))
+            .filter(|(_, expires_at)| *expires_at > now)
+            .map(|(follow_up, _)| follow_up.clone())
+    }
+
+    pub fn set_follow_up(&self, chat_id: ChatId, message_id: MessageId, follow_up: FollowUp) {
+        let expires_at = current_timestamp() + FOLLOW_UP_EXPIRATION_HOURS * 3600;
+        self.lock()
+            .follow_ups
+            .insert((chat_id, message_id), (follow_up, expires_at));
     }
 
     /// Records one audio request for the user if it fits within the limits.
@@ -152,6 +207,15 @@ impl Database {
         let deleted_cache = cache_before - state.cache.len();
         if deleted_cache > 0 {
             info!("Deleted {deleted_cache} expired cache entries");
+        }
+
+        let follow_ups_before = state.follow_ups.len();
+        state
+            .follow_ups
+            .retain(|_, (_, expires_at)| *expires_at > now);
+        let deleted_follow_ups = follow_ups_before - state.follow_ups.len();
+        if deleted_follow_ups > 0 {
+            info!("Deleted {deleted_follow_ups} expired follow-up conversations");
         }
 
         let rate_limits_before = state.rate_limits.len();
@@ -297,5 +361,47 @@ mod tests {
         assert!(db.get_cached(&file, TaskType::Transcribe).is_none());
         db.cleanup_expired();
         assert!(db.lock().cache.is_empty());
+    }
+
+    #[test]
+    fn keeps_the_latest_follow_up_turns() {
+        let mut follow_up = FollowUp::new("transcript".into());
+        for i in 1..=6 {
+            follow_up = follow_up.then(format!("q{i}"), format!("a{i}"));
+        }
+        let questions: Vec<&str> = follow_up.turns.iter().map(|(q, _)| q.as_str()).collect();
+        assert_eq!(questions, ["q3", "q4", "q5", "q6"]);
+        assert_eq!(follow_up.turns[3].1, "a6");
+    }
+
+    #[test]
+    fn answers_share_the_transcript_and_branch_from_any_message() {
+        let first = FollowUp::new("transcript".into()).then("q1".into(), "a1".into());
+        let second = first.then("q2".into(), "a2".into());
+        assert!(Arc::ptr_eq(&first.transcript, &second.transcript));
+        assert_eq!(first.turns.len(), 1);
+        assert_eq!(second.turns.len(), 2);
+    }
+
+    #[test]
+    fn keeps_follow_ups_per_chat_until_they_expire() {
+        let db = Database::default();
+        let message = MessageId(7);
+        db.set_follow_up(ChatId(1), message, FollowUp::new("a".into()));
+        db.set_follow_up(ChatId(2), message, FollowUp::new("b".into()));
+
+        assert!(db.get_follow_up(ChatId(3), message).is_none());
+        assert!(db.get_follow_up(ChatId(1), MessageId(8)).is_none());
+        let hit = db.get_follow_up(ChatId(2), message).unwrap();
+        assert_eq!(&*hit.transcript, "b");
+
+        db.lock()
+            .follow_ups
+            .get_mut(&(ChatId(1), message))
+            .unwrap()
+            .1 = 0;
+        assert!(db.get_follow_up(ChatId(1), message).is_none());
+        db.cleanup_expired();
+        assert_eq!(db.lock().follow_ups.len(), 1);
     }
 }

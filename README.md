@@ -18,8 +18,14 @@ A Telegram bot that transcribes, translates, and summarizes voice messages. Ever
    instead, which removes noise and echo, and the cleaned up recording comes
    back as a voice message
 5. Results are sent back and cached for future use
+6. Reply to a summary or translation (or, in DMs, a transcript) with a question
+   and llama.cpp answers it from the recording's transcript. Reply to an answer
+   to keep asking; each reply continues from the answer it replies to. In
+   groups only replies that end in `?` or mention the bot count as questions
 
 The bot can be added to groups to automatically transcribe voice messages. In groups, transcripts and translations are sent as an expandable quote, so long transcripts stay a few lines tall until someone taps them. You can manually transcribe videos and audio files by replying to them with the bot commands. In DMs, the bot will automatically transcribe most media sent to it, and replies in plain text.
+
+Replies to `/summarize`, `/caveman` and `/translate` results are questions for the bot everywhere. Replies to transcripts are questions only in DMs, because in groups people reply to transcripts to talk to each other. Questions can be asked for 24 hours after a result or answer is sent; after that, or after a restart, the bot asks you to run `/summarize` again in DMs and stays quiet in groups. The model sees the transcript and the last 4 questions and answers.
 
 ## Supported Commands
 
@@ -48,18 +54,19 @@ The bot can be added to groups to automatically transcribe voice messages. In gr
 - **Caching**:
   - Transcriptions and translations cached for 7 days; `/translate` and the summaries reuse a cached transcript instead of running whisper.cpp again
   - Summaries (default and caveman) cached for 1 hour
+  - Follow-up conversations (the transcript and the questions and answers about it) kept for 24 hours, by chat and message id; recordings without speech have none
   - In-memory cache uses per-result expiration timestamps with automatic cleanup
 - **Rate Limiting**:
   - Per-user tracking: 25 messages per minute, 150 messages per hour
   - Temporary per-user rate-limit records are cleaned up after 2 hours
   - Reacts with 🙊 emoji when per-user limit is exceeded
-  - Applies to all audio operations (transcribe, translate, summarize, caveman, enhance)
-- **LLM Limits** (`/translate`, `/summarize`, `/caveman`): llama.cpp is much slower than whisper.cpp and shares its GPU, so these commands have their own limits on top of the ones above
+  - Applies to all audio operations (transcribe, translate, summarize, caveman, enhance) and follow-up questions
+- **LLM Limits** (`/translate`, `/summarize`, `/caveman` and follow-up questions): llama.cpp is much slower than whisper.cpp and shares its GPU, so these commands have their own limits on top of the ones above
   - Per user: 15 requests per hour and 50 per day; reacts with 🙊 when exceeded
   - Whole bot: 100 requests per hour; reacts with 😴 when reached
   - `/translate` accepts recordings up to 10 minutes (translating takes about 15 seconds per minute of audio); summaries accept the full 30 minutes
   - Lengths are measured from the decoded audio, never taken from Telegram, because the sender's app sets that number and it can be 0 or wrong
-  - Only actual llama.cpp requests count: cached results and recordings without speech are free
+  - Only actual llama.cpp requests count: cached results and recordings without speech are free; every follow-up question counts
 - **`/enhance` Limits**: RE-USE holds the shared GPU for about 85 seconds per minute of audio, during which transcriptions take about twice as long, so it has the strictest limits
   - Per user: 5 recordings per hour and 15 per day; reacts with 🙊 when exceeded
   - Whole bot: 12 recordings per hour; reacts with 😴 when reached
