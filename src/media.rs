@@ -48,21 +48,6 @@ pub async fn to_wav(audio: Vec<u8>, sample_rate: u32, max_seconds: u32) -> Optio
     })
 }
 
-/// Encodes WAV from the RE-USE server as an Ogg Opus voice message, the only
-/// format Telegram shows as one. It is resampled to 48 kHz first, like the voice
-/// messages Telegram's apps record. Encoded straight from a lower rate, its Opus
-/// header said that rate, and Telegram drew the waveform wrong.
-pub async fn to_voice(wav: Vec<u8>) -> Option<Vec<u8>> {
-    ffmpeg(
-        wav,
-        "wav",
-        &[
-            "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg",
-        ],
-    )
-    .await
-}
-
 /// Runs ffmpeg on `input`, which must be in one of `input_formats`, and returns
 /// what it writes with `output_args`. Returns `None` after logging why it
 /// couldn't.
@@ -248,16 +233,7 @@ mod tests {
                 .seconds,
             95
         );
-        assert_eq!(
-            to_wav(opus.clone(), SPEECH_RATE, 60).await.unwrap().seconds,
-            61
-        );
-        let wav = to_wav(opus, crate::enhance::SAMPLE_RATE, 60).await.unwrap();
-        assert_eq!(wav.seconds, 61);
-        assert_eq!(
-            &wav.bytes[24..28],
-            &crate::enhance::SAMPLE_RATE.to_le_bytes()
-        );
+        assert_eq!(to_wav(opus, SPEECH_RATE, 60).await.unwrap().seconds, 61);
 
         // An mp3 whose header claims 5 seconds of high bitrate audio, followed
         // by 11 minutes at a low bitrate: ffprobe would estimate the length from
@@ -292,21 +268,6 @@ mod tests {
                 .is_none()
         );
 
-        // What RE-USE sends back goes out as an Ogg Opus voice message.
-        let wav = to_wav(
-            encode(&["-i", "sine=duration=3", "-f", "wav", "pipe:1"]),
-            crate::enhance::SAMPLE_RATE,
-            60,
-        )
-        .await
-        .unwrap();
-        let voice = to_voice(wav.bytes).await.unwrap();
-        assert!(voice.starts_with(b"OggS"));
-        let head = voice.windows(8).position(|w| w == b"OpusHead").unwrap();
-        // The input sample rate in the Opus header, which Telegram reads.
-        let rate = u32::from_le_bytes(voice[head + 12..head + 16].try_into().unwrap());
-        assert_eq!(rate, 48000);
-        assert!(to_voice(b"not audio".to_vec()).await.is_none());
         // A playlist pointing at another file in the temp directory.
         let playlist = b"ffconcat version 1.0\nfile duck-audio-1-0\n".to_vec();
         assert!(to_wav(playlist, SPEECH_RATE, 1800).await.is_none());

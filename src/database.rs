@@ -36,8 +36,6 @@ struct DatabaseState {
 
 /// A cached result and the decoded length in seconds of the recording it came
 /// from. /translate's limit reads it when it starts from a cached transcript.
-/// For /enhance the text is the file id of the cleaned up voice message, which
-/// Telegram lets the bot send again without uploading it.
 #[derive(Clone)]
 pub struct Cached {
     pub text: String,
@@ -88,9 +86,6 @@ pub enum Quota {
     /// llama.cpp requests: translations and summaries.
     #[strum(to_string = "LLM")]
     Llm,
-    /// RE-USE runs: /enhance.
-    #[strum(to_string = "RE-USE")]
-    Enhance,
 }
 
 pub struct QuotaLimits {
@@ -250,7 +245,7 @@ fn count(entries: &[RateLimitEntry], user_id: Option<UserId>, since: i64) -> usi
 fn cache_expiration_seconds(task: TaskType) -> i64 {
     match task {
         TaskType::Summarize | TaskType::Caveman => SUMMARY_CACHE_EXPIRATION_HOURS * 3600,
-        TaskType::Transcribe | TaskType::Fluid | TaskType::Translate | TaskType::Enhance => {
+        TaskType::Transcribe | TaskType::Fluid | TaskType::Translate => {
             CACHE_EXPIRATION_DAYS * 24 * 3600
         }
     }
@@ -318,18 +313,6 @@ mod tests {
         request(&db, 1);
         assert_eq!(request(&db, 1), QuotaUsage::UserLimited);
         assert_eq!(db.lock().quota_usage[&Quota::Llm].len(), 2);
-    }
-
-    #[test]
-    fn counts_each_quota_separately() {
-        let db = Database::default();
-        request(&db, 1);
-        request(&db, 1);
-        assert_eq!(request(&db, 1), QuotaUsage::UserLimited);
-        assert_eq!(
-            db.check_and_record_quota(Quota::Enhance, UserId(1), &LIMITS),
-            QuotaUsage::Allowed
-        );
     }
 
     #[test]

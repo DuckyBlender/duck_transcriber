@@ -7,13 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use teloxide::net::Download;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, FileId, FileMeta, InputFile, Me, MessageKind, ParseMode};
+use teloxide::types::{ChatAction, FileMeta, Me, MessageKind, ParseMode};
 use teloxide::utils::command::BotCommands;
 use types::{BotCommand, TaskType, audio_file};
-use utils::{SentVoice, reply, send_result, send_voice, set_reaction, start_typing_indicator};
+use utils::{reply, send_result, set_reaction, start_typing_indicator};
 
 mod database;
-mod enhance;
 mod fluid;
 mod llm;
 mod media;
@@ -36,26 +35,16 @@ const LLM_LIMITS: QuotaLimits = QuotaLimits {
 // Translating writes out the whole transcript at ~12 tokens/s, about 15 s per
 // minute of audio; 10 minutes stays well inside the LLM timeout.
 const MAX_TRANSLATE_DURATION: u32 = 10;
-// RE-USE takes about 85 seconds of the shared GPU per minute of audio at
-// 32 kHz, during which transcriptions take about twice as long, so /enhance is
-// limited the most: 12 recordings of up to a minute an hour hold the GPU for
-// about a quarter of the time.
-const ENHANCE_LIMITS: QuotaLimits = QuotaLimits {
-    per_user_hour: 5,
-    per_user_day: 15,
-    global_hour: 12,
-};
-const MAX_ENHANCE_DURATION: u32 = 1;
-// Reacted when the bot as a whole has hit the LLM or /enhance limit.
+// Reacted when the bot as a whole has hit the LLM limit.
 const BUSY_REACTION: &str = "😴";
-// Reacted instead of replying when whisper.cpp, llama.cpp or RE-USE can't
+// Reacted instead of replying when whisper.cpp, llama.cpp or Fluid can't
 // produce a result.
 const FAILED_REACTION: &str = "💔";
 
 const START_TEXT: &str = "Welcome! Send a voice message or video note to transcribe it, then reply to the transcript with a question to ask about it. You can also use /help to see all available commands.";
 // Sent in DMs when a reply to one of the bot's messages can't be answered: the
 // conversation expired, the bot restarted, the recording had no speech, or the
-// message was never about a transcript, like an enhanced recording.
+// message was never about a transcript.
 const TOO_OLD_TEXT: &str = "I can't answer questions about this message. It may be too old, the recording may have had no speech, or it isn't a transcript, translation or summary. Reply to the recording with /summarize to start again.";
 const DONATE_TEXT: &str = "<b>Support duck_transcriber_bot</b>\n\
     If you would like to help cover hosting costs, you can donate!\n\n\
@@ -185,7 +174,6 @@ async fn handle_command(
         BotCommand::Translate => (TaskType::Translate, "translate it"),
         BotCommand::Summarize => (TaskType::Summarize, "summarize it"),
         BotCommand::Caveman => (TaskType::Caveman, "summarize it like a caveman"),
-        BotCommand::Enhance => (TaskType::Enhance, "clean it up"),
     };
 
     // The audio is in the command's own message, with the command as its
@@ -284,12 +272,10 @@ fn privacy_text() -> String {
         • Transcribes with {} running locally on an RTX 3050 Mobile\n\
         • /fluid transcribes with {} running locally on the CPU\n\
         • Translates and summarizes with {} running locally on the same machine\n\
-        • /enhance cleans up audio with {} running locally on the same GPU\n\
         • Audio and text are never sent to any third-party service",
         transcribe::WHISPER_MODEL,
         fluid::FLUID_MODEL,
-        llm::LLM_MODEL,
-        enhance::REUSE_MODEL
+        llm::LLM_MODEL
     )
 }
 
@@ -303,10 +289,6 @@ fn limits_text() -> String {
         • <b>Per User:</b> {} per hour, {} per day\n\
         • <b>Whole Bot:</b> {} per hour\n\
         • <b>/translate:</b> recordings up to {} minutes\n\n\
-        <b>/enhance</b>\n\
-        • <b>Per User:</b> {} per hour, {} per day\n\
-        • <b>Whole Bot:</b> {} per hour\n\
-        • Recordings up to {}\n\n\
         Results that are already cached don't count. Everything runs on one local GPU, so the AI commands are limited to keep the bot fast for everyone.\n\n\
         <b>Reactions</b>\n\
         • 🙊 You hit your limit\n\
@@ -317,11 +299,7 @@ fn limits_text() -> String {
         LLM_LIMITS.per_user_hour,
         LLM_LIMITS.per_user_day,
         LLM_LIMITS.global_hour,
-        MAX_TRANSLATE_DURATION,
-        ENHANCE_LIMITS.per_user_hour,
-        ENHANCE_LIMITS.per_user_day,
-        ENHANCE_LIMITS.global_hour,
-        minutes(MAX_ENHANCE_DURATION)
+        MAX_TRANSLATE_DURATION
     )
 }
 
@@ -333,19 +311,12 @@ enum Stop {
     React(&'static str),
 }
 
-/// What an audio request is answered with: text, or for /enhance the cleaned
-/// up recording as a voice message.
-enum Answer {
-    /// The result and the transcript it came from, which questions about the
-    /// result are answered from. `None` when it couldn't be made.
-    Text {
-        text: String,
-        transcript: Option<String>,
-    },
-    Voice {
-        voice: InputFile,
-        seconds: u32,
-    },
+/// What an audio request is answered with: the result and the transcript it
+/// came from, which questions about the result are answered from. `None` when
+/// it couldn't be made.
+struct Answer {
+    text: String,
+    transcript: Option<String>,
 }
 
 /// Runs `task` on `file` and answers `request`. Every audio command and every
@@ -359,23 +330,18 @@ async fn handle_audio(
     user_id: UserId,
 ) {
     info!("Received audio {} for {task}", file.unique_id);
-    let action = match task {
-        TaskType::Enhance => ChatAction::UploadVoice,
-        _ => ChatAction::Typing,
-    };
     // Checked before the rate limit so a chat where the bot can't post doesn't
     // use up the sender's quota.
-    let Some(typing) = start_typing_indicator(bot.clone(), request.chat.id, action).await else {
+    let Some(typing) =
+        start_typing_indicator(bot.clone(), request.chat.id, ChatAction::Typing).await
+    else {
         return;
     };
-    let result = match task {
-        TaskType::Enhance => run_enhance(bot, db, file, user_id).await,
-        _ => run_task(bot, db, file, task, user_id).await,
-    };
+    let result = run_task(bot, db, file, task, user_id).await;
     drop(typing);
 
     match result {
-        Ok(Answer::Text { text, transcript }) => {
+        Ok(Answer { text, transcript }) => {
             let sent = send_result(bot, request, &text, task).await;
             // Recordings without speech have nothing to ask about.
             if let Some(sent) = sent
@@ -384,21 +350,6 @@ async fn handle_audio(
             {
                 let follow_up = FollowUp::new(transcript.into());
                 db.set_follow_up(sent.chat.id, sent.id, follow_up);
-            }
-        }
-        Ok(Answer::Voice { voice, seconds }) => {
-            match send_voice(bot, request, voice, seconds).await {
-                // Telegram sends a file it already has again by its id, so the
-                // id is what gets cached.
-                SentVoice::Voice(id) => {
-                    let cached = Cached {
-                        text: id.0,
-                        seconds,
-                    };
-                    db.set_cached(&file.unique_id, task, cached);
-                }
-                SentVoice::Document => {}
-                SentVoice::Failed => set_reaction(bot, request, FAILED_REACTION).await,
             }
         }
         Err(Stop::Reply(text)) => {
@@ -423,13 +374,11 @@ fn is_question(text: &str, private: bool, username: &str) -> bool {
 }
 
 /// Whether a reply to the result of `task` is a question for the bot. In groups
-/// people reply to transcripts to talk to each other, and an enhanced recording
-/// has no text of its own.
+/// people reply to transcripts to talk to each other.
 fn can_ask_about(task: TaskType, private: bool) -> bool {
     match task {
         TaskType::Summarize | TaskType::Caveman | TaskType::Translate => true,
         TaskType::Transcribe | TaskType::Fluid => private,
-        TaskType::Enhance => false,
     }
 }
 
@@ -460,7 +409,7 @@ async fn run_task(
         // was made from. That can expire first, and is then transcribed again,
         // which costs no LLM quota.
         let transcript = get_transcript(bot, db, file, task).await.ok();
-        return Ok(Answer::Text {
+        return Ok(Answer {
             text: cached.text,
             transcript: transcript.map(|transcript| transcript.text),
         });
@@ -473,14 +422,14 @@ async fn run_task(
             TaskType::Summarize | TaskType::Caveman => {
                 Err(Stop::Reply("No text found in audio".to_string()))
             }
-            _ => Ok(Answer::Text {
+            _ => Ok(Answer {
                 text: "<no text>".to_string(),
                 transcript: None,
             }),
         };
     }
     let Some(prompt) = prompt else {
-        return Ok(Answer::Text {
+        return Ok(Answer {
             text: transcript.text.clone(),
             transcript: Some(transcript.text),
         });
@@ -500,61 +449,9 @@ async fn run_task(
         seconds: transcript.seconds,
     };
     db.set_cached(&file.unique_id, task, result.clone());
-    Ok(Answer::Text {
+    Ok(Answer {
         text: result.text,
         transcript: Some(transcript.text),
-    })
-}
-
-/// The cleaned up recording for /enhance: sent again from the cache when it
-/// can, or downloaded, decoded and run through RE-USE now.
-async fn run_enhance(
-    bot: &Bot,
-    db: &Database,
-    file: &FileMeta,
-    user_id: UserId,
-) -> Result<Answer, Stop> {
-    if !db.check_and_record_usage(user_id, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_PER_HOUR) {
-        return Err(Stop::React(USER_RATE_LIMIT_REACTION));
-    }
-    // Cached results cost no quota and skip the length limit, which they passed
-    // when they were made.
-    if let Some(cached) = db.get_cached(&file.unique_id, TaskType::Enhance) {
-        info!("Found the enhanced {} in the cache", file.unique_id);
-        return Ok(Answer::Voice {
-            voice: InputFile::file_id(FileId(cached.text)),
-            seconds: cached.seconds,
-        });
-    }
-
-    let audio = download(bot, file).await?;
-    let wav = media::to_wav(audio, enhance::SAMPLE_RATE, max_seconds(TaskType::Enhance))
-        .await
-        .ok_or(Stop::React(FAILED_REACTION))?;
-    check_length(TaskType::Enhance, wav.seconds).map_err(Stop::Reply)?;
-    let slot = enhance::queue().ok_or(Stop::React(BUSY_REACTION))?;
-    // Counted only now, so recordings that are too long, broken or turned away
-    // cost nothing.
-    check_quota(db, Quota::Enhance, user_id, &ENHANCE_LIMITS)?;
-
-    info!(
-        "Enhancing {}s of audio with {}",
-        wav.seconds,
-        enhance::REUSE_MODEL
-    );
-    let started = Instant::now();
-    let enhanced = enhance::enhance(&slot, wav.bytes).await.map_err(|e| {
-        warn!("Failed to enhance audio: {e}");
-        Stop::React(FAILED_REACTION)
-    })?;
-    let voice = media::to_voice(enhanced)
-        .await
-        .ok_or(Stop::React(FAILED_REACTION))?;
-    info!("Enhanced audio in {}ms", started.elapsed().as_millis());
-
-    Ok(Answer::Voice {
-        voice: InputFile::memory(voice).file_name("enhanced.ogg"),
-        seconds: wav.seconds,
     })
 }
 
@@ -658,7 +555,6 @@ async fn download(bot: &Bot, file: &FileMeta) -> Result<Vec<u8>, Stop> {
 fn max_seconds(task: TaskType) -> u32 {
     60 * match task {
         TaskType::Translate => MAX_TRANSLATE_DURATION,
-        TaskType::Enhance => MAX_ENHANCE_DURATION,
         _ => MAX_DURATION,
     }
 }
@@ -674,19 +570,8 @@ fn check_length(task: TaskType, seconds: u32) -> Result<(), String> {
         TaskType::Translate => {
             format!("Translation is limited to recordings up to {MAX_TRANSLATE_DURATION} minutes.")
         }
-        TaskType::Enhance => {
-            format!(
-                "/enhance is limited to recordings up to {}.",
-                minutes(MAX_ENHANCE_DURATION)
-            )
-        }
         _ => format!("Duration is above {MAX_DURATION} minutes"),
     })
-}
-
-/// "1 minute", "2 minutes".
-fn minutes(n: u32) -> String {
-    format!("{n} minute{}", if n == 1 { "" } else { "s" })
 }
 
 fn setup_logging() -> Result<(), fern::InitError> {
@@ -745,31 +630,5 @@ mod tests {
             assert!(can_ask_about(task, true));
             assert!(!can_ask_about(task, false));
         }
-        assert!(!can_ask_about(TaskType::Enhance, true));
-        assert!(!can_ask_about(TaskType::Enhance, false));
-    }
-
-    #[test]
-    fn enhance_has_its_own_length_limit() {
-        assert!(check_length(TaskType::Enhance, 60).is_ok());
-        assert_eq!(
-            check_length(TaskType::Enhance, 61).unwrap_err(),
-            "/enhance is limited to recordings up to 1 minute."
-        );
-    }
-
-    #[test]
-    fn groups_only_take_questions_and_mentions() {
-        let bot = "duck_transcriber_bot";
-        assert!(is_question("lol", true, bot));
-        assert!(!is_question("lol", false, bot));
-        assert!(is_question("who is that? ", false, bot));
-        assert!(is_question("kto to？", false, bot));
-        assert!(is_question(
-            "@Duck_Transcriber_Bot summarize the plan",
-            false,
-            bot
-        ));
-        assert!(!is_question("/summarize", true, bot));
     }
 }

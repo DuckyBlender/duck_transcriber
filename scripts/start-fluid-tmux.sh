@@ -5,7 +5,7 @@ SESSION="${FLUID_TMUX_SESSION:-fluid}"
 FLUID_DIR="${FLUID_DIR:-"$HOME/fluid"}"
 # Fluid Speech Pro is FluidVoice's 25-language fine-tune of NVIDIA's Parakeet
 # TDT 0.6B v3. This is its 941 MB 8-bit GGUF for parakeet.cpp, which runs on the
-# CPU, so it doesn't touch the GPU that whisper.cpp, llama.cpp and RE-USE share.
+# CPU, so it doesn't touch the GPU that whisper.cpp and llama.cpp share.
 MODEL_URL="${FLUID_MODEL_URL:-https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-gguf/resolve/main/fluid-speech-pro-q8_0.gguf}"
 # The parakeet.cpp commit Fluid Speech Pro was tested with.
 PARAKEET_COMMIT="${FLUID_PARAKEET_COMMIT:-2eac2e7}"

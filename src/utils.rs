@@ -3,12 +3,10 @@ use log::{error, info, warn};
 use serde::de::DeserializeOwned;
 use teloxide::{
     Bot, RequestError,
-    payloads::{
-        SendDocumentSetters, SendMessageSetters, SendVoiceSetters, SetMessageReactionSetters,
-    },
+    payloads::{SendDocumentSetters, SendMessageSetters, SetMessageReactionSetters},
     prelude::Requester,
     sugar::request::RequestReplyExt,
-    types::{ChatAction, ChatId, FileId, InputFile, Message, ParseMode, ReactionType},
+    types::{ChatAction, ChatId, InputFile, Message, ParseMode, ReactionType},
     utils::html,
 };
 use tokio::time::{Duration, sleep};
@@ -36,7 +34,6 @@ pub async fn send_result(
             TaskType::Transcribe | TaskType::Fluid => "transcript",
             TaskType::Translate => "translation",
             TaskType::Summarize | TaskType::Caveman => "summary",
-            TaskType::Enhance => "recording",
         };
         info!("The {label} is too long, sending it as a file");
         let file = InputFile::memory(text.as_bytes().to_vec()).file_name(format!("{label}.txt"));
@@ -58,49 +55,6 @@ pub async fn send_result(
         }
         _ if message.chat.is_private() => reply(bot, message, text, None).await,
         _ => reply(bot, message, &expandable_quote(text), Some(ParseMode::Html)).await,
-    }
-}
-
-/// How `send_voice` got the recording out.
-pub enum SentVoice {
-    /// As a voice message, whose file id can send it again without uploading.
-    Voice(FileId),
-    /// As a file, for chats that don't take voice messages.
-    Document,
-    Failed,
-}
-
-/// Replies with an Ogg Opus voice message. Users can refuse voice messages and
-/// groups can forbid them, so when Telegram refuses it the recording goes out
-/// as a file instead.
-pub async fn send_voice(bot: &Bot, message: &Message, voice: InputFile, seconds: u32) -> SentVoice {
-    let sent = bot
-        .send_voice(message.chat.id, voice.clone())
-        .duration(seconds)
-        .reply_to(message.id)
-        .disable_notification(true)
-        .await;
-    let err = match sent {
-        Ok(sent) => {
-            return sent.voice().map_or(SentVoice::Failed, |voice| {
-                SentVoice::Voice(voice.file.id.clone())
-            });
-        }
-        Err(err) => err,
-    };
-    warn!("Failed to send voice message, sending a file instead: {err}");
-
-    let sent = bot
-        .send_document(message.chat.id, voice)
-        .reply_to(message.id)
-        .disable_notification(true)
-        .await;
-    match sent {
-        Ok(_) => SentVoice::Document,
-        Err(err) => {
-            warn!("Failed to send document: {err}");
-            SentVoice::Failed
-        }
     }
 }
 
