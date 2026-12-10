@@ -14,6 +14,14 @@ pub async fn transcribe(wav: Vec<u8>) -> Result<String, String> {
         .text("response_format", "verbose_json")
         .text("temperature", "0.0")
         .text("temperature_inc", "0.2")
+        // Against repetition and hallucination: beam search instead of greedy,
+        // a stricter entropy check so repetitive text falls back to sampling,
+        // and less carried-over context (whisper.cpp's default is 224 tokens).
+        // Values as recommended by whisper.cpp's author:
+        // https://github.com/ggml-org/whisper.cpp/issues/1507#issuecomment-1816263320
+        .text("beam_size", "5")
+        .text("entropy_thold", "2.8")
+        .text("max_context", "64")
         .text("language", "auto")
         .text("no_language_probabilities", "true")
         .part("file", wav_part(wav));
