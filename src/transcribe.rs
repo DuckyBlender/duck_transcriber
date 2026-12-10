@@ -12,8 +12,6 @@ pub async fn transcribe(wav: Vec<u8>) -> Result<String, String> {
     let url = env::var("WHISPER_LOCAL_URL").unwrap_or_else(|_| DEFAULT_WHISPER_URL.to_string());
     let form = reqwest::multipart::Form::new()
         .text("response_format", "verbose_json")
-        .text("temperature", "0.0")
-        .text("temperature_inc", "0.2")
         // Against repetition and hallucination: beam search instead of greedy,
         // a stricter entropy check so repetitive text falls back to sampling,
         // and less carried-over context (whisper.cpp's default is 224 tokens).
