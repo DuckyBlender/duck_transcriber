@@ -36,7 +36,8 @@ pub async fn send_result(
             TaskType::Summarize | TaskType::Caveman => "summary",
         };
         info!("The {label} is too long, sending it as a file");
-        let file = InputFile::memory(text.as_bytes().to_vec()).file_name(format!("{label}.txt"));
+        // Telegram previews .md files in the chat, but not .txt.
+        let file = InputFile::memory(text.as_bytes().to_vec()).file_name(format!("{label}.md"));
         let sent = bot
             .send_document(message.chat.id, file)
             .caption(format!("Your {label} is too long. Here is the file:"))
